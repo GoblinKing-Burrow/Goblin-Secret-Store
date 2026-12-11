@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync, readFileSync, statSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -37,20 +38,121 @@ function fixture(t) {
     },
   };
 }
-test("deleted-agent cleanup removes only exact explicit grants and preserves history and secrets", (t) => {
+function issue(store, id, actor, field = "token") {
+  return store.agent("use", { id, field }, actor).$burrowManaged;
+}
+function resolve(store, handle, actor) {
+  return store.resolve(handle.reference, { ...actor, version: handle.version });
+}
+
+test("deleted-agent cleanup preserves shared credentials, metadata, and portable restore", (t) => {
   const f = fixture(t);
-  const exact = f.s.put(input);
-  const unrelated = f.s.put({ ...input, name: "unrelated", acl: { mode: "agents", agents: ["one-extra"], active: true } });
-  const all = f.s.put({ ...input, name: "all", acl: { mode: "all", agents: [], active: true } });
-  const auditBefore = f.s.auditPage({}).entries;
-  const result = f.s.removeDeletedAgent("one");
-  assert.deepEqual(result, { changed: 1 });
-  assert.deepEqual(f.s.raw(exact.id).acl.agents, []);
-  assert.deepEqual(f.s.raw(unrelated.id).acl.agents, ["one-extra"]);
-  assert.equal(f.s.raw(all.id).acl.mode, "all");
-  assert.equal(f.s.raw(exact.id).fields[0].encrypted.data.length > 0, true);
-  assert.equal(JSON.stringify(result).includes(input.fields[0].value), false);
-  assert.deepEqual(f.s.auditPage({}).entries, auditBefore);
+  const { s } = f;
+  const remaining = { ...caller, agentId: "two" };
+  const similar = { ...caller, agentId: "one-extra" };
+  const shared = s.put({
+    ...input,
+    template: "custom",
+    serviceUrl: "https://fixture.example",
+    fields: [
+      ...input.fields,
+      { name: "empty", type: "secret", protected: true, value: "" },
+      { name: "label", type: "text", protected: false, value: "public fixture" },
+    ],
+    acl: { mode: "agents", agents: ["one", "two"], active: true },
+  });
+  const inactive = s.put({ ...input, name: "inactive", acl: { ...shared.acl, active: false } });
+  const exact = s.put(input);
+  const unrelated = s.put({ ...input, name: "unrelated", acl: { mode: "agents", agents: ["one-extra"], active: true } });
+  const all = s.put({ ...input, name: "all", acl: { mode: "all", agents: [], active: true } });
+  const unrelatedBefore = s.raw(unrelated.id);
+  const allBefore = s.raw(all.id);
+  const deletedHandle = issue(s, shared.id, caller);
+  const remainingHandle = issue(s, shared.id, remaining);
+  const unrelatedHandle = issue(s, unrelated.id, similar);
+  const auditBefore = s.auditPage().events;
+
+  assert.deepEqual(s.removeDeletedAgent("one"), { changed: 3 });
+  assert.deepEqual(s.auditPage().events, auditBefore);
+  assert.deepEqual(s.raw(unrelated.id), unrelatedBefore);
+  assert.deepEqual(s.raw(all.id), allBefore);
+  const cleaned = s.raw(shared.id);
+  assert.notEqual(cleaned.version, shared.version);
+  const expected = { ...shared, version: cleaned.version, acl: { ...shared.acl, agents: ["two"] } };
+  assert.deepEqual(s.view(cleaned), expected);
+  const { acl, ...expectedAgentRecord } = expected;
+  assert.deepEqual(s.agent("read", { id: shared.id }, remaining).record, expectedAgentRecord);
+  assert.deepEqual(expectedAgentRecord.fields.map((field) => field.hasValue), [true, false, undefined]);
+  const token = input.fields[0].value;
+  assert.equal(s.protectedValue(cleaned, cleaned.fields[0]), token);
+  assert.equal(s.protectedValue(cleaned, cleaned.fields[1]), "");
+  const remainingInactive = s.raw(inactive.id);
+  assert.deepEqual(remainingInactive.acl, { ...acl, active: false });
+  assert.equal(s.protectedValue(remainingInactive, remainingInactive.fields[0]), token);
+  const noGrantees = s.raw(exact.id);
+  assert.deepEqual(noGrantees.acl.agents, []);
+  assert.equal(s.protectedValue(noGrantees, noGrantees.fields[0]), token);
+  assert.throws(() => issue(s, inactive.id, remaining), /denied/);
+  assert.throws(() => issue(s, shared.id, caller), /denied/);
+  assert.throws(() => resolve(s, deletedHandle, caller), /denied/);
+  assert.throws(() => resolve(s, remainingHandle, remaining), /denied/);
+  assert.equal(resolve(s, issue(s, shared.id, remaining), remaining), token);
+  assert.equal(resolve(s, unrelatedHandle, similar), token);
+
+  const snapshot = s.all();
+  assert.deepEqual(s.removeDeletedAgent("one"), { changed: 0 });
+  const reopened = f.restart();
+  assert.deepEqual(reopened.all(), snapshot);
+  assert.equal(resolve(reopened, issue(reopened, shared.id, remaining), remaining), token);
+
+  const { s: restored } = fixture(t);
+  const passphrase = "cleanup-fixture-passphrase";
+  const { backup } = reopened.backup(passphrase);
+  assert.equal(backup.includes(token), false);
+  assert.deepEqual(restored.restore(passphrase, backup), { ok: true, restored: snapshot.length });
+  const imported = restored.raw(shared.id);
+  assert.deepEqual(imported.acl, { ...acl, active: false });
+  assert.equal(restored.protectedValue(imported, imported.fields[0]), token);
+  assert.equal(restored.protectedValue(imported, imported.fields[1]), "");
+  assert.deepEqual(imported.fields[2], cleaned.fields[2]);
+  assert.throws(() => issue(restored, shared.id, remaining), /denied/);
+});
+
+test("interrupting identity cleanup after its first write preserves the entire vault", (t) => {
+  const f = fixture(t);
+  const acl = { mode: "agents", agents: ["one", "two"], active: true };
+  for (const name of ["first fixture", "second fixture"]) f.s.put({ ...input, name, acl });
+  const before = f.s.all();
+  const auditBefore = f.s.auditPage().events;
+  const { signal, status, error, stderr } = spawnSync(process.execPath, [
+    "--input-type=module", "-e", `
+      const { Store } = await import(process.argv[1]);
+      const store = new Store({ directory: process.argv[2] });
+      // Connection-local hook proves an UPDATE happened before interrupting it.
+      store.db.function("interrupt_cleanup", () => process.kill(process.pid, "SIGKILL"));
+      store.db.exec("CREATE TEMP TRIGGER cleanup_interrupt AFTER UPDATE ON records BEGIN SELECT interrupt_cleanup(); END");
+      store.removeDeletedAgent("one");
+    `, new URL("./store.mjs", import.meta.url).href, f.directory,
+  ], { timeout: 10_000, encoding: "utf8" });
+  assert.ifError(error);
+  assert.equal(signal, "SIGKILL", `Child exited with ${status}: ${stderr}`);
+
+  const reopened = f.restart();
+  assert.deepEqual(reopened.all(), before);
+  assert.deepEqual(reopened.auditPage().events, auditBefore);
+  const remaining = { ...caller, agentId: "two" };
+  for (const { id } of before) {
+    for (const actor of [caller, remaining]) {
+      assert.equal(resolve(reopened, issue(reopened, id, actor), actor), input.fields[0].value);
+    }
+  }
+  const { s: restored } = fixture(t);
+  const passphrase = "interruption-fixture-passphrase";
+  assert.deepEqual(restored.restore(passphrase, reopened.backup(passphrase).backup), { ok: true, restored: before.length });
+  for (const record of restored.all()) {
+    assert.deepEqual(record.acl, { ...acl, active: false });
+    assert.equal(restored.protectedValue(record, record.fields[0]), input.fields[0].value);
+  }
 });
 test("crypto binding, persistence, modes, CRUD versions and managed revocation", (t) => {
   const f = fixture(t);

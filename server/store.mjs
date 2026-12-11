@@ -79,14 +79,32 @@ export function encrypt(key, value, binding) {
 // GCM ciphertext has the plaintext byte length. Empty values have an empty
 // payload even in legacy records; no decryption or schema migration is needed.
 export const hasProtectedValue = (field) => field.encrypted?.data?.length > 0;
+class UnreadableProtectedValue extends Error {}
+function decodeEnvelopePart(encoded, length) {
+  if (typeof encoded !== "string") throw new UnreadableProtectedValue();
+  const bytes = Buffer.from(encoded, "base64");
+  if ((length !== undefined && bytes.length !== length) || bytes.toString("base64") !== encoded)
+    throw new UnreadableProtectedValue();
+  return bytes;
+}
 export function decrypt(key, v, binding) {
-  const c = createDecipheriv("aes-256-gcm", key, Buffer.from(v.iv, "base64"));
+  const iv = decodeEnvelopePart(v?.iv, 12);
+  const tag = decodeEnvelopePart(v?.tag, 16);
+  const data = decodeEnvelopePart(v?.data);
+  const c = createDecipheriv("aes-256-gcm", key, iv);
   c.setAAD(Buffer.from(binding));
-  c.setAuthTag(Buffer.from(v.tag, "base64"));
-  return Buffer.concat([
-    c.update(Buffer.from(v.data, "base64")),
-    c.final(),
-  ]).toString("utf8");
+  c.setAuthTag(tag);
+  const value = c.update(data);
+  let final;
+  try {
+    final = c.final();
+  } catch (error) {
+    // Node reports GCM authentication failure here without an error code.
+    // Do not quarantine on errors from other crypto operations or the database.
+    if (error.code !== undefined || error.message !== "Unsupported state or unable to authenticate data") throw error;
+    throw new UnreadableProtectedValue();
+  }
+  return Buffer.concat([value, final]).toString("utf8");
 }
 const derive = (p, s) =>
   scryptSync(p, s, 32, { N: 32768, r: 8, p: 1, maxmem: 64 * 1024 * 1024 });
@@ -289,8 +307,10 @@ export class Store {
     return record;
   }
   view(r) {
+    const { quarantineBindingVersion, ...record } = r;
     return {
-      ...r,
+      ...record,
+      ...(quarantineBindingVersion !== undefined ? { quarantined: true } : {}),
       serviceUrl: r.serviceUrl ?? "",
       fields: r.fields.map((f) =>
         f.protected
@@ -313,6 +333,7 @@ export class Store {
   }
   allowed(r, c) {
     return (
+      r.quarantineBindingVersion === undefined &&
       str(c?.agentId) &&
       r.acl.active &&
       (r.acl.mode === "all" ||
@@ -398,6 +419,7 @@ export class Store {
     return this.transaction(() => {
       const old = id ? this.raw(id) : null;
       if (old && input.version !== old.version) fail("version_conflict", 409);
+      if (old?.quarantineBindingVersion !== undefined) fail("record_quarantined", 409);
       if (!old && this.all().length >= this.limits.records)
         fail("record_limit", 413);
       const r = this.validated(input, old);
@@ -434,9 +456,28 @@ export class Store {
       for (const row of rows) {
         const record = JSON.parse(row.data);
         if (record.acl?.mode !== "agents" || !record.acl.agents.includes(agentId)) continue;
-        record.acl = { ...record.acl, agents: record.acl.agents.filter((id) => id !== agentId) };
-        record.version = randomUUID();
-        this.db.prepare("UPDATE records SET data=? WHERE id=?").run(JSON.stringify(record), row.id);
+        // The version invalidates outstanding handles and is also authenticated
+        // by each protected field. Read under the old binding before rebinding.
+        const next = {
+          ...record,
+          acl: { ...record.acl, agents: record.acl.agents.filter((id) => id !== agentId) },
+          version: randomUUID(),
+        };
+        if (record.quarantineBindingVersion === undefined) {
+          try {
+            next.fields = record.fields.map((field) => field.protected
+              ? { ...field, encrypted: encrypt(this.key, this.protectedValue(record, field), bind(next, field)) }
+              : field);
+          } catch (error) {
+            if (!(error instanceof UnreadableProtectedValue)) throw error;
+            // The map never replaced next.fields: preserve all original envelopes
+            // and the version they authenticate, but do not serve that binding.
+            next.quarantineBindingVersion = record.version;
+            next.acl.active = false;
+            this.audit("quarantine", "denied", agentId, record.id, record.name);
+          }
+        }
+        this.db.prepare("UPDATE records SET data=? WHERE id=?").run(JSON.stringify(next), row.id);
         changed++;
       }
       return { changed };
@@ -499,7 +540,7 @@ export class Store {
     }
   }
   protectedValue(record, field) {
-    if (!record || !field?.protected || !record.fields.includes(field)) fail();
+    if (!record || record.quarantineBindingVersion !== undefined || !field?.protected || !record.fields.includes(field)) fail();
     return decrypt(this.key, field.encrypted, bind(record, field));
   }
   resolve(ref, c) {
@@ -518,7 +559,7 @@ export class Store {
       if (String(r.version) !== t.version || !this.allowed(r, c)) fail();
       const f = r.fields.find((f) => f.name === t.field && f.protected);
       if (!f) fail();
-      const value = decrypt(this.key, f.encrypted, bind(r, f));
+      const value = this.protectedValue(r, f);
       this.audit("use", "ok", c.agentId, r.id, r.name);
       return value;
     } catch {
@@ -528,13 +569,18 @@ export class Store {
   }
   backup(passphrase) {
     password(passphrase);
+    const records = this.all();
+    // The portable restore format cannot restore quarantined envelopes. Never
+    // produce a partial archive or promise a backup that cannot be restored.
+    if (records.some((record) => record.quarantineBindingVersion !== undefined))
+      fail("backup_quarantined_records", 409);
     const salt = randomBytes(32).toString("base64"),
       key = derive(passphrase, salt);
     try {
       const payload = JSON.stringify({
         format: 1,
         key: this.key.toString("base64"),
-        records: this.all(),
+        records,
       });
       const backup = JSON.stringify({
         format: 1,
@@ -578,6 +624,7 @@ export class Store {
         if (
           !/^[a-f0-9-]{36}$/.test(r.id) ||
           seen.has(r.id) ||
+          r.quarantineBindingVersion !== undefined ||
           !((Number.isSafeInteger(r.version) && r.version >= 1) ||
             (typeof r.version === "string" && /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(r.version)))
         )

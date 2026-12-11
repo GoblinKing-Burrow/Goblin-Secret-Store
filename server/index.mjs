@@ -134,17 +134,22 @@ export function activate(context) {
   );
   context.secretReferences?.register({
     scheme: "gss",
-    list: () => ({
-      references: store.all().flatMap((record) => record.fields
-        .filter((field) => field.protected)
-        .map((field) => ({
-          reference: credentialReference(record, field),
-          label: credentialLabel(record, field),
-          type: ["credential", "secret", "token", "password", "private-key"].includes(field.type) ? field.type : "secret",
-          ...Object.fromEntries(record.fields.filter((candidate) => !candidate.protected && ["username", "url", "service"].includes(candidate.type)).map((candidate) => [candidate.type, candidate.value])),
-        }))),
-    }),
-    resolve: (reference) => {
+    list: async () => {
+      await ready;
+      const records = store.all().filter((record) => record.quarantineBindingVersion === undefined);
+      return {
+        references: records.flatMap((record) => record.fields
+          .filter((field) => field.protected)
+          .map((field) => ({
+            reference: credentialReference(record, field),
+            label: credentialLabel(record, field),
+            type: ["credential", "secret", "token", "password", "private-key"].includes(field.type) ? field.type : "secret",
+            ...Object.fromEntries(record.fields.filter((candidate) => !candidate.protected && ["username", "url", "service"].includes(candidate.type)).map((candidate) => [candidate.type, candidate.value])),
+          }))),
+      };
+    },
+    resolve: async (reference) => {
+      await ready;
       const match = typeof reference === "string" ? reference.match(/^\{\{gss:([a-f0-9-]{36})\/(?:(sha256)\/([a-f0-9]{64})|([^{}]+))\}\}$/) : null;
       if (!match) fail("invalid_reference", 400);
       const record = store.raw(match[1]);
@@ -175,11 +180,16 @@ export function activate(context) {
           action === "list" ? [] : action === "use" ? ["id", "field"] : ["id"],
         additionalProperties: false,
       },
-      handler: (args, caller) => store.agent(action, args, caller),
+      handler: async (args, caller) => {
+        await ready;
+        return store.agent(action, args, caller);
+      },
       ...(action === "use"
         ? {
-            resolveProtectedReference: (ref, caller) =>
-              store.resolve(ref, caller),
+            resolveProtectedReference: async (ref, caller) => {
+              await ready;
+              return store.resolve(ref, caller);
+            },
           }
         : {}),
     });

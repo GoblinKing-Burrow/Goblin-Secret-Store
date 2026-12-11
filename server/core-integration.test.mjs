@@ -93,10 +93,16 @@ test("actual core child IPC routes/auth header/grants/managed consume/revocation
       return response;
     };
     let asset;
-    await createModRoute({ mods })({ req: { method: 'GET' }, res: { writeHead(status) { assert.equal(status, 200); }, end(body) { asset = String(body); } }, url: new URL('http://fixture/api/mods/goblin-secret-store/ui/archive.js') });
+    // Current Core serves generation-qualified assets from the catalog.
+    const { archiveUrl, controlUrl } = modCatalog(mods)[0].ui;
+    assert.match(archiveUrl, /^\/api\/mods\/goblin-secret-store\/.*ui\/archive\.js$/);
+    await createModRoute({ mods, sendJson: (_res, status, body) => assert.fail(`Archive request failed: ${status} ${JSON.stringify(body)}`) })({
+      req: { method: 'GET' },
+      res: { writeHead(status) { assert.equal(status, 200); }, end(body) { asset = String(body); } },
+      url: new URL(archiveUrl, 'http://fixture'),
+    });
     assert.match(asset, /export function mountArchive/);
-    assert.equal(modCatalog(mods)[0].ui.archiveUrl, '/api/mods/goblin-secret-store/ui/archive.js');
-    assert.equal(modCatalog(mods)[0].ui.controlUrl, undefined);
+    assert.equal(controlUrl, undefined);
     assert.equal((await http('GET', '/audit')).status, 401);
     assert.equal((await http("GET", "/records")).status, 401);
     const races = await Promise.all([

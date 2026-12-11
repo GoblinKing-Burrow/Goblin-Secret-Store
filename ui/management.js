@@ -29,7 +29,11 @@ export function mountManagement({ root, detailRoot = null, api, section = 'crede
   const content = el('div', null, 'settings-stack'); view.append(content, notice); root.replaceChildren(view);
   const unsubscribe = session.subscribe(() => { if (!live) return; invalidateManagementState(); void load(); });
   const message = (text, error = false) => { lastError = error ? text : ''; notice.textContent = text; notice.setAttribute('role', error ? 'alert' : 'status'); notice.className = error ? 'settings-request-error' : 'settings-status'; };
-  const err = e => e?.message || 'Request failed';
+  const err = e => {
+    if (e?.message === 'backup_quarantined_records') return 'Backup not created: the vault contains a quarantined credential. No records were skipped.';
+    if (e?.message === 'record_quarantined') return 'This credential is quarantined. Its saved data was not changed.';
+    return e?.message || 'Request failed';
+  };
   async function request(path, options = {}) {
     if (!live) throw new DOMException('Vault view closed.', 'AbortError');
     const headers = { ...options.headers };
@@ -155,6 +159,7 @@ export function mountManagement({ root, detailRoot = null, api, section = 'crede
       b.style.justifySelf = 'stretch';
       b.style.overflowWrap = 'anywhere'; b.style.whiteSpace = 'normal';
       b.append(el('strong', record.name));
+      if (record.quarantined) b.append(el('span', ' · Quarantined'));
       list.append(b);
     }
     sidebar.append(list);
@@ -298,6 +303,11 @@ export function mountManagement({ root, detailRoot = null, api, section = 'crede
   }
   function access(panel, record) {
     const box = el('section', null, 'setting-section settings-stack'); box.append(el('h2', `Agent access · ${record.name}`), el('p', record.acl.active ? 'Explicit access is independent of Burrow tool grants.' : 'Restored assignment inactive. Regrant access explicitly; editing the record does not reactivate it.', 'settings-help'));
+    if (record.quarantined) {
+      box.replaceChildren(el('h2', `Agent access · ${record.name}`), el('p', 'Quarantined. Agent access cannot be granted.', 'settings-help'));
+      panel.append(box);
+      return;
+    }
     const mode = el('select'); for (const [value, text] of [['none', 'No agents'], ['agents', 'Selected agents'], ['all', 'All agents']]) { const option = el('option', text); option.value = value; mode.append(option); } mode.value = record.acl.mode; box.append(label('Access scope', mode));
     const choices = el('div', null, 'settings-stack');
     choices.setAttribute('role', 'group'); choices.setAttribute('aria-label', 'Agent choices');
