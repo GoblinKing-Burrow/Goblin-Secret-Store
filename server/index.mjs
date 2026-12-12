@@ -24,11 +24,31 @@ const credentialLabel = (record, field) => {
   const label = `${record.name} — ${field.name}`;
   return label.length <= 240 ? label : `${shorten(record.name, 240 - 3 - field.name.length)} — ${field.name}`;
 };
+function catalogEntries(record, paged = false) {
+  const optional = record.serviceUrl ? { url: record.serviceUrl } : {};
+  for (const field of record.fields) {
+    if (!field.protected && ["username", "url", "service"].includes(field.type))
+      optional[field.type] = field.value;
+  }
+  // Match legacy Core projection after applying last-field precedence.
+  if (paged) for (const [key, value] of Object.entries(optional)) {
+    if (typeof value !== "string" || value.length > 500) delete optional[key];
+  }
+  return record.fields.filter(field => field.protected).map(field => ({
+    reference: credentialReference(record, field),
+    label: credentialLabel(record, field),
+    type: ["credential", "secret", "token", "password", "private-key"].includes(field.type) ? field.type : "secret",
+    ...optional,
+  }));
+}
+
 export function activate(context) {
   let limits = {};
   if (process.env.GSS_LIMITS_JSON) {
     try {
       limits = JSON.parse(process.env.GSS_LIMITS_JSON);
+      if (limits === null || typeof limits !== "object" || Array.isArray(limits))
+        throw Error();
       for (const [k, v] of Object.entries(limits))
         if (
           ![
@@ -51,10 +71,13 @@ export function activate(context) {
   }
   const store = new Store({ limits });
   let ready = Promise.resolve();
-  const reconcile = async () => {
+  const directoryIds = async () => {
     const identities = await context.agents.list({ includeHidden: true });
     if (!Array.isArray(identities) || identities.some(agent => !agent || typeof agent.id !== "string")) throw new Error("agent_directory_invalid");
-    const present = new Set(identities.filter((agent) => agent && typeof agent.id === "string").map((agent) => agent.id));
+    return new Set(identities.map(agent => agent.id));
+  };
+  const reconcile = async () => {
+    const present = await directoryIds();
     for (const record of store.all()) {
       if (record.acl?.mode !== "agents") continue;
       for (const agentId of record.acl.agents) if (!present.has(agentId)) store.removeDeletedAgent(agentId);
@@ -111,9 +134,15 @@ export function activate(context) {
   });
   route("get", "/templates", () => ({ templates }));
   route("get", "/agents", () => context.agents.list());
-  route("get", "/records", () => ({
-    records: store.all().map((r) => store.view(r)),
-  }));
+  route("get", "/records", async () => {
+    const records = store.all().map((r) => store.view(r));
+    const assigned = new Set(records.flatMap(r => r.acl.mode === "agents" ? r.acl.agents : []));
+    if (!assigned.size) return { records };
+    // Distinguish deleted identities from picker filtering without exposing
+    // any hidden identity that is not already present in a saved ACL.
+    const present = await directoryIds();
+    return { records, knownAssignedAgentIds: [...assigned].filter(id => present.has(id)) };
+  });
   route("post", "/records", (r) => ({ record: store.put(r.body) }));
   route("get", "/records/:id", (r) => ({
     record: store.view(store.raw(r.params.id)),
@@ -137,16 +166,12 @@ export function activate(context) {
     list: async () => {
       await ready;
       const records = store.all().filter((record) => record.quarantineBindingVersion === undefined);
-      return {
-        references: records.flatMap((record) => record.fields
-          .filter((field) => field.protected)
-          .map((field) => ({
-            reference: credentialReference(record, field),
-            label: credentialLabel(record, field),
-            type: ["credential", "secret", "token", "password", "private-key"].includes(field.type) ? field.type : "secret",
-            ...Object.fromEntries(record.fields.filter((candidate) => !candidate.protected && ["username", "url", "service"].includes(candidate.type)).map((candidate) => [candidate.type, candidate.value])),
-          }))),
-      };
+      return { references: records.flatMap(record => catalogEntries(record)) };
+    },
+    listPage: async (input, { signal, pack }) => {
+      await ready;
+      signal?.throwIfAborted();
+      return pack(store.catalogPage(input, signal, record => catalogEntries(record, true)));
     },
     resolve: async (reference) => {
       await ready;

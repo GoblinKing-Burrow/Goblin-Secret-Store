@@ -62,9 +62,9 @@ GSS supplies protected values to compatible consumers; it does not automatically
 
 ## Editing credentials
 
-Protected fields are write-only in Settings: saved values cannot be revealed or copied back out. For an existing protected field with the same name and type, leave its value blank to keep it, enter a new value to replace it, or select **Replace stored value with an empty string** to clear it.
+Protected fields are write-only in Settings: saved values cannot be revealed or copied back out. Leave a protected field blank to keep its value, even when renaming it. Changing its type requires a replacement or **Clear protected value**. Public values and private-key drafts accept multiline text; other protected fields use a single-line editor. Multiline paste preserves the text supplied by the clipboard, including its line endings.
 
-Renaming a field, changing its type, or changing whether it is protected changes that field's identity. Supply its intended value again; a blank changed field does not retain the old secret. Changing an existing credential's template keeps its fields until you adjust them explicitly.
+Changing an existing credential's template keeps its fields until you adjust them explicitly.
 
 Use **Agent sharing → Save access** to change permissions. After a restore, use **Regrant access**; editing and saving the credential alone does not reactivate its restored assignment.
 

@@ -20,6 +20,14 @@ import os from "node:os";
 export const fail = (code = "denied", statusCode = 403) => {
   throw Object.assign(new Error(code), { statusCode });
 };
+// Validate absolute deadlines, not only duration integers. No lifetime ceiling.
+export const checkedDeadline = (now, duration) => {
+  const deadline = now + duration;
+  if (!Number.isSafeInteger(now) || !Number.isSafeInteger(duration) ||
+      duration < 1 || !Number.isSafeInteger(deadline))
+    fail("invalid_limits", 500);
+  return deadline;
+};
 const str = (v, n = 256) =>
   typeof v === "string" && v.length > 0 && v.length <= n;
 const types = [
@@ -137,6 +145,9 @@ export class Store {
       refMs: 60000,
       ...limits,
     };
+    const now = Date.now();
+    checkedDeadline(now, this.limits.sessionMs);
+    checkedDeadline(now, this.limits.refMs);
     if (!path.isAbsolute(directory)) fail("storage_absolute_required", 500);
     mkdirSync(directory, { recursive: true, mode: 0o700 });
     if (lstatSync(directory).isSymbolicLink()) fail("storage_symlink", 500);
@@ -162,6 +173,16 @@ export class Store {
     this.db.exec(
       "PRAGMA journal_mode=DELETE; PRAGMA secure_delete=ON; PRAGMA busy_timeout=5000; CREATE TABLE IF NOT EXISTS records(id TEXT PRIMARY KEY, data TEXT NOT NULL); CREATE TABLE IF NOT EXISTS config(k TEXT PRIMARY KEY,v TEXT NOT NULL); CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY,at TEXT,action TEXT,outcome TEXT,agentId TEXT,recordId TEXT,recordName TEXT);",
     );
+    // Mutate the catalog generation in the same SQLite transaction as each
+    // record write (including restore, quarantine and other connections).
+    // Audit/session activity must not invalidate an in-progress traversal.
+    for (const event of ["INSERT", "UPDATE", "DELETE"]) {
+      this.db.exec(`CREATE TRIGGER IF NOT EXISTS catalog_${event} AFTER ${event} ON records
+        BEGIN
+          INSERT INTO config(k,v) VALUES('catalog_revision',hex(randomblob(16)))
+          ON CONFLICT(k) DO UPDATE SET v=excluded.v;
+        END`);
+    }
     // Older vaults have audit rows without labels. Do not infer their historical names
     // from the current record: it may have been renamed or deleted.
     if (!this.db.prepare("PRAGMA table_info(audit)").all().some((column) => column.name === "recordName"))
@@ -247,12 +268,13 @@ export class Store {
     }
   }
   session() {
-    for (const [k, v] of this.sessions)
-      if (v <= Date.now()) this.sessions.delete(k);
-    if (this.sessions.size >= 256) fail("session_limit", 429);
-    const session = randomBytes(32).toString("base64url"),
+    const now = Date.now(),
       expiresInMs = this.limits.sessionMs,
-      expiresAt = Date.now() + expiresInMs;
+      expiresAt = checkedDeadline(now, expiresInMs);
+    for (const [k, v] of this.sessions)
+      if (v <= now) this.sessions.delete(k);
+    if (this.sessions.size >= 256) fail("session_limit", 429);
+    const session = randomBytes(32).toString("base64url");
     this.sessions.set(session, expiresAt);
     return { session, expiresAt, expiresInMs };
   }
@@ -295,6 +317,37 @@ export class Store {
         : null;
     if (!r) fail("not_found", 404);
     return JSON.parse(r.data);
+  }
+  catalogPage({ after, revision, limit }, signal, project) {
+    // A split record is revisited inclusively. Fixed-width ASCII IDs have
+    // the same binary order as the prefix of their generated references.
+    const start = after === null ? "" : after.slice("{{gss:".length, "{{gss:".length + 36);
+    this.db.exec("BEGIN");
+    try {
+      const current = this.config("catalog_revision") ?? "initial";
+      const batch = { revision: current, references: [], hasMore: false };
+      // Core's pack checks generation before validating continuation progress.
+      if (revision !== null && current !== revision) return batch;
+      const rows = this.db.prepare("SELECT data FROM records WHERE id >= ? ORDER BY id");
+      for (const row of rows.iterate(start)) {
+        signal?.throwIfAborted();
+        const record = JSON.parse(row.data);
+        if (record.quarantineBindingVersion !== undefined) continue;
+        const entries = project(record);
+        entries.sort((a, b) => a.reference < b.reference ? -1 : a.reference > b.reference ? 1 : 0);
+        for (const entry of entries) {
+          if (after !== null && entry.reference <= after) continue;
+          if (batch.references.length === limit) {
+            batch.hasMore = true;
+            return batch;
+          }
+          batch.references.push(entry);
+        }
+      }
+      return batch;
+    } finally {
+      this.db.exec("ROLLBACK"); // end the read snapshot before packing/IPC
+    }
   }
   all() {
     return this.db
@@ -407,6 +460,7 @@ export class Store {
         Buffer.byteLength(value) > this.limits.valueBytes
       )
         fail("invalid_value", 400);
+      if (f.protected && !value.isWellFormed()) fail("invalid_value_unicode", 400);
       const field = { name: f.name, type: f.type, protected: f.protected };
       if (f.protected)
         field.encrypted = encrypt(this.key, value, bind(r, field));
@@ -502,8 +556,10 @@ export class Store {
       if (action === "read") return { record: this.agentView(r) };
       const f = r.fields.find((f) => f.name === args?.field && f.protected);
       if (!f || !hasProtectedValue(f)) fail();
+      const now = Date.now(),
+        expires = checkedDeadline(now, this.limits.refMs);
       for (const [k, v] of this.refs)
-        if (v.expires <= Date.now()) this.refs.delete(k);
+        if (v.expires <= now) this.refs.delete(k);
       if (this.refs.size >= this.limits.refs) fail("reference_limit", 429);
       const reference = randomBytes(32).toString("base64url");
       this.refs.set(reference, {
@@ -515,7 +571,7 @@ export class Store {
           sessionId: c.sessionId,
           conversationId: c.conversationId,
         },
-        expires: Date.now() + this.limits.refMs,
+        expires,
       });
       this.audit("issue", "ok", c.agentId, r.id, r.name);
       return {

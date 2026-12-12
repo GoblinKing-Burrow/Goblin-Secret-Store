@@ -506,3 +506,26 @@ test('simultaneous renames preserve source row identity rather than target field
     assert.equal(s.resolve(ref.reference, { ...caller, version: ref.version }), expected);
   }
 });
+
+test('multiline values survive an unrelated edit and reopen; malformed protected text rejects atomically', (t) => {
+  const f = fixture(t);
+  const publicValue = '  first\r\nsecond\nthird\r🧪  ';
+  const protectedValue = '  synthetic\r\nprotected\nvalue 🧪\r  ';
+  const acl = { mode: 'agents', agents: ['one'], active: true };
+  const record = f.s.put({ name: 'Fixture', template: 'custom', acl, fields: [
+    { name: 'public', type: 'text', protected: false, value: publicValue },
+    { name: 'token', type: 'token', protected: true, value: protectedValue },
+  ] });
+  const renamed = f.s.put({ ...record, name: 'Renamed fixture' }, record.id);
+  for (const value of ['\ud800', 'invalid \udc00 suffix']) {
+    assert.throws(() => f.s.put({ ...renamed, fields: [renamed.fields[0], { ...renamed.fields[1], value }] }, record.id), { message: 'invalid_value_unicode', statusCode: 400 });
+  }
+  f.restart();
+  const reopened = f.s.view(f.s.raw(record.id));
+  assert.deepEqual(reopened, renamed);
+  assert.equal(reopened.fields[0].value, publicValue);
+  assert.equal(reopened.fields[1].value, undefined);
+  assert.equal(resolve(f.s, issue(f.s, record.id, caller), caller), protectedValue);
+  assert.deepEqual(reopened.acl, acl);
+  assert.throws(() => issue(f.s, record.id, { ...caller, agentId: 'other' }), /denied/);
+});

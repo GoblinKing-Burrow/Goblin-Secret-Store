@@ -11,6 +11,8 @@ class Element {
   // Native selector buttons have a strong label; mirror their DOM textContent.
   get textContent() { return (this._textContent || '') + (this.tagName === 'button' ? this.children.map(child => child.textContent).join('') : ''); }
   set textContent(value) { this._textContent = value; }
+  get value() { return this._value; }
+  set value(text) { this._value = this.tagName === 'textarea' ? text.replace(/\r\n?/g, '\n') : text; }
   append(...items) { for (const item of items) { item.parent = this; this.children.push(item); } }
   replaceChildren(...items) { this.children = []; this.append(...items); }
   setAttribute(k, v) { this[k] = v; }
@@ -449,25 +451,25 @@ test('protection toggle masks a drafted value immediately and survives field red
   assert.deepEqual(JSON.parse(calls.find(c => c[0] === '/records' && c[1]?.method === 'POST')[1].body).fields[0], { name: 'api', type: 'text', protected: true, value: 'sensitive draft' });
 }));
 
-test('private key stays multiline while masked and preserves LF/CRLF drafts through redraw and save', async () => fixture((path, init) => {
+test('private key stays multiline while masked through DOM input, redraw and save', async () => fixture((path, init) => {
   if (path === '/records' && !init?.method) return { records: [] };
   if (path === '/records' && init?.method === 'POST') return { record: { id: 'created' } };
   return { ...base(path), ...(path === '/templates' ? { templates: [{ id: 'ssh-key', fields: [{ name: 'privateKey', type: 'private-key', protected: true }] }] } : {}) };
 }, async ({ root, calls, find }) => {
   let row = rows(root)[0], value = rowInput(row, 'Field value');
   assert.equal(value.tagName, 'textarea'); assert.equal(value.className, 'gss-masked-value');
-  value.value = '-----BEGIN KEY-----\r\nline one\nline two\r\n-----END KEY-----';
+  value.value = '-----BEGIN KEY-----\nline one\nline two\n-----END KEY-----';
   find('button', 'Enter multiline key (visible)').click();
   row = rows(root)[0]; value = rowInput(row, 'Field value (visible while editing)');
-  assert.equal(value.tagName, 'textarea'); assert.equal(value.value, '-----BEGIN KEY-----\r\nline one\nline two\r\n-----END KEY-----');
+  assert.equal(value.tagName, 'textarea'); assert.equal(value.value, '-----BEGIN KEY-----\nline one\nline two\n-----END KEY-----');
   find('button', 'Mask private key').click();
   row = rows(root)[0]; value = rowInput(row, 'Field value');
   assert.equal(value.tagName, 'textarea'); assert.equal(value.className, 'gss-masked-value');
-  assert.equal(value.value, '-----BEGIN KEY-----\r\nline one\nline two\r\n-----END KEY-----');
+  assert.equal(value.value, '-----BEGIN KEY-----\nline one\nline two\n-----END KEY-----');
   labeled(root, 'Credential name (public)').value = 'SSH key';
   await root.descendants().find(n => n.tagName === 'form').fire('submit'); await flush();
   const saved = JSON.parse(calls.find(c => c[0] === '/records' && c[1]?.method === 'POST')[1].body);
-  assert.equal(saved.fields[0].value, '-----BEGIN KEY-----\r\nline one\nline two\r\n-----END KEY-----');
+  assert.equal(saved.fields[0].value, '-----BEGIN KEY-----\nline one\nline two\n-----END KEY-----');
 }));
 
 test('archive authenticates locally, forwards date and walks cursor without management reads', async () => {
@@ -843,3 +845,56 @@ test('restore confirmation is discarded when the vault unlock changes during fil
     assert.equal(JSON.parse(restored[0][1].body).backup, '{"fresh":true}');
   } finally { cleanup(); session.invalidate('second-unlock'); globalThis.document = oldDocument; }
 });
+
+test('active selected ACL preserves picker-hidden identities and removes only truly unavailable IDs', async () => fixture((path, init) => {
+  if (path === '/records') return {
+    records: [{ id: 'r', name: 'Example', version: 2, acl: { mode: 'agents', agents: ['a', 'filtered-id', 'deleted-id'], active: true } }],
+    knownAssignedAgentIds: ['a', 'filtered-id'],
+  };
+  if (path === '/records/r/acl') return {};
+  return base(path);
+}, async ({ calls, find, root }) => {
+  find('button', 'Example').click();
+  const text = root.descendants().map(n => n.textContent).join(' ');
+  assert.match(text, /not shown in the picker/);
+  assert.doesNotMatch(text, /filtered-id/);
+  assert.match(text, /deleted-id · unavailable/);
+  find('span', 'Agent A').parent.children[0].checked = false;
+  find('button', 'Save access').click(); await flush();
+  assert.deepEqual(JSON.parse(calls.find(([p]) => p === '/records/r/acl')[1].body).acl, { mode: 'agents', agents: ['filtered-id'], active: true });
+}, 'sharing'));
+
+for (const [active, ids, known] of [[true, ['deleted-id'], []], [true, [], []], [false, ['filtered-id'], ['filtered-id']]]) {
+  test(`selected ACL saves a deny-all selection without resurrecting missing grants: ${active}/${ids}`, async () => {
+    let record = { id: 'r', name: 'Example', version: 2, acl: { mode: 'agents', agents: ids, active } };
+    await fixture((path, init) => {
+      if (path === '/records') return { records: [record], knownAssignedAgentIds: known };
+      if (path === '/records/r/acl') { record = { ...record, ...JSON.parse(init.body), version: 3 }; return { record }; }
+      return base(path);
+    }, async ({ calls, find }) => {
+      find('button', 'Example').click();
+      assert.equal(find('p', 'No agents selected.').hidden, false);
+      const action = find('button', active ? 'Save access' : 'Regrant access');
+      if (active && !ids.length) { assert.equal(action.disabled, true); return; }
+      action.click(); await flush();
+      assert.deepEqual(JSON.parse(calls.find(([p]) => p === '/records/r/acl')[1].body).acl, { mode: 'agents', agents: [], active: true });
+      assert.equal(find('p', 'No agents selected.').hidden, false);
+      assert.equal(find('button', 'Save access').disabled, true);
+    }, 'sharing');
+  });
+}
+
+
+test('unrelated edit keeps raw multiline public text across browser-style normalization and a redraw', async () => editCredential([
+  { name: 'notes', type: 'text', protected: false, value: '  alpha\r\nbeta\r🧪\n  ' }, savedField('token', 'token'),
+], async ({ root, calls, find }) => {
+  assert.equal(rowInput(rows(root)[0], 'Field value').value, '  alpha\nbeta\n🧪\n  ');
+  labeled(root, 'Credential name (public)').value = 'Updated';
+  find('button', 'Add field').click();
+  rows(root).at(-1).children.find(c => c.tagName === 'button' && c.textContent === 'Remove field').click();
+  await submitCredential(root);
+  assert.deepEqual(credentialUpdates(calls)[0].fields, [
+    { name: 'notes', type: 'text', protected: false, value: '  alpha\r\nbeta\r🧪\n  ' },
+    { name: 'token', type: 'token', protected: true },
+  ]);
+}));

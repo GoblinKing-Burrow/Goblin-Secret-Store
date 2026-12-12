@@ -5,6 +5,7 @@ import path from "node:path";
 import os from "node:os";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createRequire } from "node:module";
+import { catalogCases, catalogRecord, catalogValue } from "./catalog.fixture.mjs";
 // Actual sibling core, not a mock host. Override to a separate checkout if needed.
 const core = path.resolve(process.env.BURROW_CORE_ROOT || fileURLToPath(new URL("../../Burrow-Backend/", import.meta.url)));
 const requireCore = createRequire(path.join(core, "package.json"));
@@ -24,7 +25,7 @@ const { executeReviewedProposalActions } = await import(`${core}/src/proposal-ex
 const { protectToolOutput, resolveManagedProtectedBindings } = await import(
   `${core}/src/protected-values.mjs`
 );
-test("actual core child IPC routes/auth header/grants/managed consume/revocation/restart", async () => {
+test("actual core child IPC routes/auth header/grants/managed consume/revocation/restart", async (t) => {
   const root = await mkdtemp(path.join(os.tmpdir(), "gss-core-"));
   const dir = path.join(root, "mods", "goblin-secret-store");
   await mkdir(dir, { recursive: true });
@@ -225,6 +226,33 @@ test("actual core child IPC routes/auth header/grants/managed consume/revocation
       assert.equal(denial.nativeToolResults[0].ok, false);
       assert.equal(JSON.stringify(denial).includes('integration-fixture-value'), false);
     }
+    await t.test("Core catalog projects URL fallback and resolves compact references without changing tool access", async () => {
+      const cases = [];
+      for (const fixture of catalogCases) {
+        const saved = await http("POST", "/records", catalogRecord(fixture, "one"), undefined, headers);
+        assert.equal(saved.status, 200, fixture[0]);
+        cases.push({ fixture, record: saved.body.record });
+      }
+      const projected = await listSecretReferences(mods, { scheme: "gss" });
+      assert.equal(JSON.stringify(projected).includes(catalogValue), false);
+      for (const { fixture, record } of cases) {
+        const [label, serviceUrl, , rawUrl] = fixture;
+        const entry = projected.references.find(item => item.reference.startsWith(`{{gss:${record.id}/sha256/`));
+        assert.ok(entry, label);
+        // The 501-unit fallback stays in the raw Mod catalog, but Core omits it.
+        assert.equal(entry.url, label === "501 units" ? undefined : rawUrl, label);
+        assert.equal(await resolveSecretReference(mods, entry.reference), catalogValue, label);
+        const allowed = (await execute('one', caps, 'gss_read', { id: record.id })).nativeToolResults[0];
+        assert.equal(allowed.ok, true, label);
+        assert.equal(allowed.output.record.name, record.name, label);
+        assert.equal(allowed.output.record.serviceUrl, serviceUrl, label);
+        assert.equal(JSON.stringify(allowed).includes(catalogValue), false, label);
+        const denied = (await execute('two', other, 'gss_read', { id: record.id })).nativeToolResults[0];
+        assert.equal(denied.ok, false, label);
+        assert.equal(JSON.stringify(denied).includes(catalogValue), false, label);
+        assert.equal((await http("DELETE", `/records/${record.id}`, { version: record.version }, undefined, headers)).status, 200, label);
+      }
+    });
     const use = await execute('one', caps, 'gss_use', { id: record.id, field: 'token' });
     assert.equal(use.nativeToolResults[0].ok, true);
     assert.equal(use.nativeToolResults[0].protection.status, 'protected');
