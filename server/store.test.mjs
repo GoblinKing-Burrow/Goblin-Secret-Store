@@ -529,3 +529,68 @@ test('multiline values survive an unrelated edit and reopen; malformed protected
   assert.deepEqual(reopened.acl, acl);
   assert.throws(() => issue(f.s, record.id, { ...caller, agentId: 'other' }), /denied/);
 });
+
+const denied = { message: "denied", statusCode: 403 };
+for (const mutation of ["put", "setAcl", "remove"]) {
+  test(`${mutation} reclaims only committed record handles at capacity`, (t) => {
+    const { s } = fixture(t);
+    s.limits.refs = 3;
+    const r = s.put(input);
+    const old = [issue(s, r.id, caller), issue(s, r.id, caller)];
+    const sibling = s.put(input);
+    const keep = issue(s, sibling.id, caller);
+    const mutate = version => mutation === "remove"
+      ? s.remove(r.id, version)
+      : mutation === "put" ? s.put({ ...r, version, name: "updated" }, r.id)
+      : s.setAcl(r.id, { version, acl: { ...r.acl, active: false } });
+    assert.throws(() => mutate("stale"), /version_conflict/);
+    const commit = t.mock.method(s.db, "exec", function (sql) {
+      if (sql === "COMMIT") throw Error("synthetic commit failure");
+      return Object.getPrototypeOf(this).exec.call(this, sql);
+    });
+    assert.throws(() => mutate(r.version), /synthetic commit failure/);
+    commit.mock.restore();
+    for (const handle of old) {
+      assert.throws(() => resolve(s, handle, { ...caller, sessionId: "other" }), denied);
+      assert.equal(resolve(s, handle, caller), input.fields[0].value);
+    }
+    assert.throws(() => issue(s, sibling.id, caller), denied);
+    mutate(r.version);
+    assert.deepEqual([...s.refs.keys()], [keep.reference]);
+    for (const handle of old) assert.throws(() => resolve(s, handle, caller), denied);
+    assert.equal(resolve(s, keep, caller), input.fields[0].value);
+    issue(s, sibling.id, caller);
+    issue(s, sibling.id, caller);
+    assert.throws(() => issue(s, sibling.id, caller), denied);
+    s.refs.get(keep.reference).expires = 0;
+    issue(s, sibling.id, caller);
+    assert.equal(s.refs.has(keep.reference), false);
+  });
+}
+
+test("agent cleanup drops rotated records and exact caller even without ACL changes", (t) => {
+  const { s } = fixture(t);
+  s.limits.refs = 3;
+  const other = { ...caller, agentId: "one-extra" };
+  const shared = s.put({ ...input, acl: { ...input.acl, agents: [caller.agentId, other.agentId] } });
+  const all = s.put({ ...input, acl: { mode: "all", agents: [], active: true } });
+  const rotated = issue(s, shared.id, other);
+  const revoked = issue(s, all.id, caller);
+  const keep = issue(s, all.id, other);
+  s.db.exec("CREATE TEMP TRIGGER abort_cleanup AFTER UPDATE ON records BEGIN SELECT RAISE(ABORT,'synthetic rollback'); END");
+  assert.throws(() => s.removeDeletedAgent(caller.agentId), /synthetic rollback/);
+  assert.equal(resolve(s, rotated, other), input.fields[0].value);
+  assert.equal(resolve(s, revoked, caller), input.fields[0].value);
+  s.db.exec("DROP TRIGGER abort_cleanup");
+  assert.deepEqual(s.removeDeletedAgent(caller.agentId), { changed: 1 });
+  assert.deepEqual([...s.refs.keys()], [keep.reference]);
+  assert.throws(() => resolve(s, rotated, other), denied);
+  assert.throws(() => resolve(s, revoked, caller), denied);
+  const onlyAll = { ...caller, agentId: "all-only" };
+  const transient = issue(s, all.id, onlyAll);
+  assert.deepEqual(s.removeDeletedAgent(onlyAll.agentId), { changed: 0 });
+  assert.throws(() => resolve(s, transient, onlyAll), denied);
+  assert.equal(resolve(s, keep, other), input.fields[0].value);
+  issue(s, shared.id, other);
+  issue(s, all.id, other);
+});

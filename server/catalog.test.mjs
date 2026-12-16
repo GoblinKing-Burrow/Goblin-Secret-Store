@@ -45,7 +45,7 @@ test('standalone catalog serviceUrl fallback preserves explicit fields, exact me
   }
 });
 
-test('catalog pages use packed progress, exact legacy projection and transactional revisions', async t => {
+test('catalog pages use packed progress, bounded metadata and transactional revisions', async t => {
   const root = mkdtempSync(`${tmpdir()}/gss-pages-`);
   const previous = process.env.GSS_DATA_DIR;
   process.env.GSS_DATA_DIR = root;
@@ -70,7 +70,10 @@ test('catalog pages use packed progress, exact legacy projection and transaction
   assert.equal((await page()).hasMore, false);
   const records = catalogCases.map(entry => writer.put(catalogRecord(entry, 'allowed')));
   const legacy = (await provider.list()).references.sort((a,b) => a.reference < b.reference ? -1 : 1);
-  for (const entry of legacy) if (entry.url?.length > 500) delete entry.url;
+  for (const entry of legacy) if (entry.url?.length > 500) {
+    delete entry.url;
+    entry.unavailableMetadata = { url: 'over_budget' };
+  }
   const first = await page();
   const seen = [];
   let current = first;
@@ -91,4 +94,29 @@ test('catalog pages use packed progress, exact legacy projection and transaction
   writer.db.prepare('UPDATE records SET data=data WHERE id=?').run(records[1].id);
   await assert.rejects(page(updated.references[0].reference, updated.revision), /stale/);
   await assert.rejects(provider.listPage({}, { signal: AbortSignal.abort() }), { name: 'AbortError' });
+
+  const exact = '🧪'.repeat(250), long = exact + '!';
+  for (const [username, url, expected] of [
+    [long, long, { unavailableMetadata: { username: 'over_budget', url: 'over_budget' } }],
+    [long, '', { url: '', unavailableMetadata: { username: 'over_budget' } }],
+    [exact, long, { username: exact, unavailableMetadata: { url: 'over_budget' } }],
+    ['', exact, { username: '', url: exact }],
+  ]) {
+    const fields = ['username', 'url'].flatMap(type => [
+      { name: `z-${type}`, type, protected: false, value: 'earlier' },
+      { name: `y-${type}`, type, protected: false, value: long },
+      { name: `a-${type}`, type, protected: false, value: type === 'username' ? username : url },
+      { name: `hidden-${type}`, type, protected: true, value: long },
+    ]);
+    const record = writer.put(catalogRecord(['budget', 'https://fallback.example/', fields], 'allowed'));
+    const matches = item => item.reference.startsWith(`{{gss:${record.id}/`);
+    const raw = (await provider.list()).references.filter(matches);
+    const batch = await provider.listPage({ after: null, revision: null, limit: 100 }, { pack: value => value });
+    const projected = batch.references.filter(matches);
+    assert.equal(projected.length, 3);
+    for (const { reference, label, type, ...metadata } of projected) {
+      assert.deepEqual(metadata, expected);
+      assert.deepEqual(raw.find(item => item.reference === reference), { reference, label, type, username, url });
+    }
+  }
 });

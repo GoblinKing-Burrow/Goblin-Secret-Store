@@ -469,8 +469,14 @@ export class Store {
     }
     return r;
   }
+  // References are process-local. Apply mutation invalidations only after
+  // transaction() returns, so failed writes and failed commits leave them intact.
+  #dropRefs(matches) {
+    for (const [key, ref] of this.refs)
+      if (matches(ref)) this.refs.delete(key);
+  }
   put(input, id, reassign = false) {
-    return this.transaction(() => {
+    const saved = this.transaction(() => {
       const old = id ? this.raw(id) : null;
       if (old && input.version !== old.version) fail("version_conflict", 409);
       if (old?.quarantineBindingVersion !== undefined) fail("record_quarantined", 409);
@@ -484,15 +490,18 @@ export class Store {
       this.audit(old ? "update" : "create", "ok", null, r.id, r.name);
       return this.view(r);
     });
+    if (id) this.#dropRefs(ref => ref.id === id);
+    return saved;
   }
   remove(id, version) {
-    return this.transaction(() => {
+    this.transaction(() => {
       const record = this.raw(id);
       if (record.version !== version) fail("version_conflict", 409);
       this.db.prepare("DELETE FROM records WHERE id=?").run(id);
       this.audit("delete", "ok", null, id, record.name);
-      return { ok: true };
     });
+    this.#dropRefs(ref => ref.id === id);
+    return { ok: true };
   }
   setAcl(id, input) {
     const old = this.raw(id);
@@ -504,9 +513,9 @@ export class Store {
   }
   removeDeletedAgent(agentId) {
     if (typeof agentId !== "string" || !agentId) throw new Error("deleted_agent_invalid");
-    return this.transaction(() => {
+    const changed = this.transaction(() => {
       const rows = this.db.prepare("SELECT id,data FROM records ORDER BY id").all();
-      let changed = 0;
+      const ids = new Set();
       for (const row of rows) {
         const record = JSON.parse(row.data);
         if (record.acl?.mode !== "agents" || !record.acl.agents.includes(agentId)) continue;
@@ -532,10 +541,13 @@ export class Store {
           }
         }
         this.db.prepare("UPDATE records SET data=? WHERE id=?").run(JSON.stringify(next), row.id);
-        changed++;
+        ids.add(row.id);
       }
-      return { changed };
+      return ids;
     });
+    // All-access records do not rotate, but the deleted caller's handles must go.
+    this.#dropRefs(ref => changed.has(ref.id) || ref.caller.agentId === agentId);
+    return { changed: changed.size };
   }
   agent(action, args, c) {
     try {
@@ -558,8 +570,7 @@ export class Store {
       if (!f || !hasProtectedValue(f)) fail();
       const now = Date.now(),
         expires = checkedDeadline(now, this.limits.refMs);
-      for (const [k, v] of this.refs)
-        if (v.expires <= now) this.refs.delete(k);
+      this.#dropRefs(ref => ref.expires <= now);
       if (this.refs.size >= this.limits.refs) fail("reference_limit", 429);
       const reference = randomBytes(32).toString("base64url");
       this.refs.set(reference, {

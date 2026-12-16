@@ -30,9 +30,15 @@ function catalogEntries(record, paged = false) {
     if (!field.protected && ["username", "url", "service"].includes(field.type))
       optional[field.type] = field.value;
   }
-  // Match legacy Core projection after applying last-field precedence.
-  if (paged) for (const [key, value] of Object.entries(optional)) {
-    if (typeof value !== "string" || value.length > 500) delete optional[key];
+  // Budget only the winning public values; never substitute an earlier field
+  // or the service URL when the winner is empty or too long.
+  if (paged) {
+    for (const [key, value] of Object.entries(optional)) {
+      if (typeof value === "string" && value.length <= 500) continue;
+      delete optional[key];
+      if (typeof value === "string" && (key === "username" || key === "url"))
+        (optional.unavailableMetadata ??= {})[key] = "over_budget";
+    }
   }
   return record.fields.filter(field => field.protected).map(field => ({
     reference: credentialReference(record, field),

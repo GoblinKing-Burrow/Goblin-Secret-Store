@@ -235,10 +235,15 @@ test("actual core child IPC routes/auth header/grants/managed consume/revocation
       }
       const projected = await listSecretReferences(mods, { scheme: "gss" });
       assert.equal(JSON.stringify(projected).includes(catalogValue), false);
+      const { createReferencePager } = await import(`${core}/src/secret-reference-pages.mjs`);
+      const page = await createReferencePager(() => mods)(new URLSearchParams('scheme=gss'), 'manager');
       for (const { fixture, record } of cases) {
         const [label, serviceUrl, , rawUrl] = fixture;
         const entry = projected.references.find(item => item.reference.startsWith(`{{gss:${record.id}/sha256/`));
         assert.ok(entry, label);
+        const paged = page.references.find(row => row.reference === entry.reference);
+        assert.deepEqual(paged, entry);
+        assert.deepEqual(entry.unavailableMetadata, label === '501 units' ? { url: 'over_budget' } : undefined);
         // The 501-unit fallback stays in the raw Mod catalog, but Core omits it.
         assert.equal(entry.url, label === "501 units" ? undefined : rawUrl, label);
         assert.equal(await resolveSecretReference(mods, entry.reference), catalogValue, label);
@@ -251,6 +256,36 @@ test("actual core child IPC routes/auth header/grants/managed consume/revocation
         assert.equal(denied.ok, false, label);
         assert.equal(JSON.stringify(denied).includes(catalogValue), false, label);
         assert.equal((await http("DELETE", `/records/${record.id}`, { version: record.version }, undefined, headers)).status, 200, label);
+      }
+    });
+    await t.test('hosted reference uses one exact inherited or explicit identity through consumption', async () => {
+      const identity = { agentId: 'one', sessionId: 's', conversationId: 'c' };
+      const registry = new Map();
+      const issue = explicit => executeReviewedProposalActions({
+        ...explicit,
+        executionContext: { stores: app.stores, ...caps, ...identity, protectedValues: registry },
+        actions: [{ index: 0, tool: 'mcp_call', mcpProvider: provider, mcpToolName: 'gss_use',
+          mcpArguments: { id: record.id, field: 'token' } }],
+        reviews: [{ index: 0, status: 'allowed' }],
+      });
+      for (const key of Object.keys(identity)) {
+        await assert.rejects(issue({ ...identity, [key]: 'other' }), /tool_caller_identity_mismatch/);
+      }
+      assert.equal(registry.size, 0);
+      for (const explicit of [identity, {}]) {
+        const out = await issue(explicit);
+        assert.ok(out.nativeToolResults[0].ok);
+        const ref = out.nativeToolResults[0].protectedValues[0].ref;
+        const authorize = async () => !!(await grants.get(provider)).enabled;
+        for (const length of [128, 129]) {
+          const key = 'X'.repeat(length);
+          const value = await resolveManagedProtectedBindings({ [key]: ref }, registry, { caller: identity, authorize });
+          assert.equal(value.env[key], 'integration-fixture-value');
+        }
+        for (const key of Object.keys(identity)) {
+          const denied = await resolveManagedProtectedBindings({ X: ref }, registry, { caller: { ...identity, [key]: 'other' }, authorize });
+          assert.deepEqual(denied.errors, ['protected_binding_denied:X']);
+        }
       }
     });
     const use = await execute('one', caps, 'gss_use', { id: record.id, field: 'token' });
