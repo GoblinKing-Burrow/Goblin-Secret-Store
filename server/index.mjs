@@ -1,3 +1,4 @@
+import { observe } from './telemetry.mjs';
 import { createHash } from "node:crypto";
 import { Store, templates, fail } from "./store.mjs";
 // Adapt accepted metadata to Core's bounded reference/label grammar, not vice versa.
@@ -78,7 +79,7 @@ export function activate(context) {
   const store = new Store({ limits });
   let ready = Promise.resolve();
   const directoryIds = async () => {
-    const identities = await context.agents.list({ includeHidden: true });
+    const identities = await observe(context, 'sync', async () => context.agents.list({ includeHidden: true }));
     if (!Array.isArray(identities) || identities.some(agent => !agent || typeof agent.id !== "string")) throw new Error("agent_directory_invalid");
     return new Set(identities.map(agent => agent.id));
   };
@@ -139,7 +140,7 @@ export function activate(context) {
     return { ok: true };
   });
   route("get", "/templates", () => ({ templates }));
-  route("get", "/agents", () => context.agents.list());
+  route("get", "/agents", () => observe(context, 'sync', async () => context.agents.list()));
   route("get", "/records", async () => {
     const records = store.all().map((r) => store.view(r));
     const assigned = new Set(records.flatMap(r => r.acl.mode === "agents" ? r.acl.agents : []));
