@@ -40,8 +40,8 @@ Use a published version tag for stable installations. Review the public release 
 2. Open **Settings → Goblin Secret Store → Credentials**.
 3. If Burrow authentication is enabled, your authenticated operator session is used automatically. Otherwise, the first visitor must **Claim vault** with a local password of at least 12 characters on a trusted, isolated network. On later visits, use **Unlock vault**.
 4. Name the credential, choose a template, and enter its fields. Keep sensitive values in fields marked **Protected (write-only)**. Credential names and field keys are public metadata.
-5. Select **Save credential**. New credentials start with no agent access.
-6. Open **Agent sharing**, select the credential, and choose **Selected agents** or **All agents** under **Access scope**. Select **Save access**. All agents includes future agents.
+5. Select **Save changes**. New credentials start with no agent access.
+6. Open **Agent sharing**, select the credential, and choose **Selected agents** or **All agents** under **Access scope**. Select **Save changes**. All agents includes future agents.
 7. Ask an authorized agent to use the credential as described below.
 8. Open **Backup & restore**, download an encrypted backup, and complete a restore drill before relying on the vault.
 
@@ -66,7 +66,7 @@ Protected fields are write-only in Settings: saved values cannot be revealed or 
 
 Changing an existing credential's template keeps its fields until you adjust them explicitly.
 
-Use **Agent sharing → Save access** to change permissions. After a restore, use **Regrant access**; editing and saving the credential alone does not reactivate its restored assignment.
+Use **Agent sharing → Save changes** to change permissions. After a restore, use **Regrant access**; editing and saving the credential alone does not reactivate its restored assignment.
 
 ## Access model
 

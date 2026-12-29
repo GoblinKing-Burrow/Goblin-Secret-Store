@@ -95,14 +95,14 @@ test('draft becomes clean again when edited values are reverted', async () => fi
   const name = find('Credential name (public)').children[0];
   name.value = 'changed'; name.fire('input'); assert.equal(draft().dirty, true);
   name.value = record.name; name.fire('input'); assert.equal(draft().dirty, false);
-  assert.equal(find('Save credential').disabled, true);
+  assert.equal(find('Save changes').disabled, true);
 }));
 test('rejected save keeps dirty draft and protected value and permits retry', async () => fixture(async ({ find, draft }) => {
   find('Credential one').click();
   const value = find('Field value').children[0]; value.value = 'synthetic-test-secret'; value.fire('input');
   assert.equal(await draft().save(), false);
   assert.equal(draft().dirty, true); assert.equal(draft().busy, false);
-  assert.equal(value.value, 'synthetic-test-secret'); assert.equal(find('Save credential').disabled, false);
+  assert.equal(value.value, 'synthetic-test-secret'); assert.equal(find('Save changes').disabled, false);
 }, { handler: (path, init) => path === '/records/r1' && init.method === 'PUT' ? Promise.reject(new Error('Version conflict; reload required.')) : undefined }));
 test('delete uses shared confirmation and cancellation does not write or discard edits', async () => fixture(async ({ find, calls, draft }) => {
   find('Credential one').click(); const name = find('Credential name (public)').children[0]; name.value = 'changed'; name.fire('input');
@@ -151,7 +151,7 @@ test('confirmation from an invalidated session cannot delete after a fresh authe
 });
 test('stale-only ACL cleanup remains an explicit enabled action without editing another grant', async () => fixture(async ({ find, calls }) => {
   find('Credential one').click();
-  const save = find('Save access'); assert.equal(Boolean(save.disabled), false); await save.click(); await flush();
+  const save = find('Remove unavailable assignments'); assert.equal(Boolean(save.disabled), false); await save.click(); await flush();
   assert.deepEqual(JSON.parse(calls.find(([path]) => path.endsWith('/acl'))[1].body).acl, { mode: 'agents', agents: ['disabled'], active: true });
 }, { section: 'sharing', handler: (path) => {
   if (path === '/records') return { records: [{ ...structuredClone(record), acl: { mode: 'agents', agents: ['disabled', 'missing'], active: true } }] };
@@ -175,3 +175,50 @@ test('owned Settings surfaces opt into shared normalization without replacing ho
     assert.equal(surface.className.includes('settings-content-workspace'), false);
   }
 }));
+
+test('credential discard drops unsaved protected values without writing or changing selection', async () => fixture(({ find, draft, calls }) => {
+  find('Credential one').click();
+  assert.equal(find('Discard').disabled, true);
+  const value = find('Field value').children[0];
+  value.value = 'synthetic-test-secret'; value.fire('input');
+  assert.equal(find('Save changes').disabled, false);
+  find('Discard').click();
+  assert.equal(find('Field value').children[0].value, '');
+  assert.equal(find('Credential one')['aria-pressed'], 'true');
+  assert.equal(draft().dirty, false);
+  assert.equal(find('Save changes').disabled, true);
+  assert.equal(calls.some(([, init]) => init.method), false);
+}));
+
+test('sharing failures retain selections; local discard and shared Save never regrant restored access', async () => {
+  let attempts = 0;
+  const restored = { ...record, acl: { ...record.acl, active: false } };
+  await fixture(async ({ find, draft, calls }) => {
+    find('Credential one').click();
+    const edit = () => { const scope = find('Access scope').children[0]; scope.value = 'all'; scope.fire('change'); };
+    edit();
+    assert.equal(find('Regrant access').disabled, true);
+    const pending = find('Save changes').click();
+    assert.ok(draft().busy && find('Discard').disabled);
+    assert.equal(await pending, false);
+    assert.equal(find('Access scope').children[0].value, 'all');
+    assert.ok(draft().dirty && !draft().busy);
+    find('Discard').click();
+    assert.equal(find('Access scope').children[0].value, 'none');
+    assert.equal(attempts, 1);
+    edit();
+    assert.equal(await draft().save(), true);
+    assert.equal(draft().dirty, false);
+    assert.equal(find('Regrant access').disabled, false);
+    for (const [, init] of calls.filter(([path]) => path.endsWith('/acl'))) {
+      assert.deepEqual(JSON.parse(init.body).acl, { mode: 'all', agents: [], active: false });
+    }
+  }, { section: 'sharing', handler(path, init) {
+    if (path === '/records') return { records: [restored] };
+    if (path.endsWith('/acl')) {
+      if (++attempts === 1) return Promise.reject(new Error('Save rejected'));
+      restored.acl = JSON.parse(init.body).acl;
+      return { record: restored };
+    }
+  } });
+});

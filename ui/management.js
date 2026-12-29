@@ -94,17 +94,31 @@ export function mountManagement({ root, detailRoot = null, api, section = 'crede
   const write = (path, method, body) => request(path, { method, body: JSON.stringify(body) });
   function publishDraft() {
     if (!live || typeof setDraft !== 'function') return;
-    setDraft({ dirty: Boolean(draftScope?.dirty()), busy, save: () => draftScope?.save() ?? Promise.resolve(false),
-      discard: () => { if (!busy && live) { draftScope = null; render(); } } });
+    const scope = draftScope;
+    setDraft({ dirty: Boolean(scope?.dirty()), busy,
+      save: async () => live && !busy && scope === draftScope && (!scope?.dirty() || scope.save()),
+      discard: () => discardDraft(scope) });
   }
-  function bindDraft(form, snapshot, save, action) {
+  function discardDraft(scope) {
+    if (!live || busy || scope !== draftScope || !scope?.dirty()) return;
+    message('');
+    render();
+  }
+  function bindDraft(form, snapshot, save, action, discard, command) {
     const baseline = snapshot();
     const dirty = () => snapshot() !== baseline;
-    draftScope = { dirty, save };
-    const changed = () => { if (!live) return; if (action) action.disabled = busy || !dirty(); publishDraft(); };
+    const scope = { dirty, save, changed };
+    draftScope = scope;
+    function changed() {
+      if (!live || draftScope !== scope) return;
+      const edited = dirty();
+      action.disabled = discard.disabled = busy || !edited;
+      if (command) command.disabled = busy || edited;
+      publishDraft();
+    }
+    discard.addEventListener('click', () => discardDraft(scope));
     form.addEventListener('input', changed);
     form.addEventListener('change', changed);
-    draftScope.changed = changed;
     changed();
     return changed;
   }
@@ -328,7 +342,9 @@ export function mountManagement({ root, detailRoot = null, api, section = 'crede
     drawFields();
     template.addEventListener('change', () => { if (record) { message('Changing a template retains the existing fields; adjust fields explicitly.'); changed(); return; } draft = templates.find(t => t.id === template.value)?.fields.map(f => ({ ...f })) || []; drawFields(); });
     body.append(button('Add field', () => { captureFields(); draft.push({ name: '', type: 'text', protected: false }); drawFields(); }));
-    const actions = el('div', null, 'model-actions'), save = el('button', 'Save credential', 'primary'); save.type = 'submit'; actions.append(save);
+    const actions = el('div', null, 'model-actions'), save = el('button', 'Save changes', 'primary');
+    const discard = el('button', 'Discard', 'secondary'); discard.type = 'button';
+    save.type = 'submit'; actions.append(discard, save);
     if (record) actions.append(button('Create another credential', () => guarded(() => { selected = null; render(); })));
     if (record) {
       const danger = el('div', null, 'settings-danger-actions');
@@ -347,6 +363,7 @@ export function mountManagement({ root, detailRoot = null, api, section = 'crede
     if (!record) body.append(actions);
     async function saveCredential() {
       if (!live || busy) return false;
+      if (draftScope?.save !== saveCredential || !draftScope.dirty()) return false;
       if (form.reportValidity && !form.reportValidity()) return false;
       captureFields();
       const fieldData = draft.map(f => ({ name: f.name.trim(), type: f.type, protected: f.protected }));
@@ -375,11 +392,11 @@ export function mountManagement({ root, detailRoot = null, api, section = 'crede
     changed = bindDraft(form, () => {
       captureFields();
       return JSON.stringify([name.value, serviceUrl.value, template.value, draft.map(f => [f.name, f.type, f.protected, f.editValue, f.clear, f.protectedOrigin?.name])]);
-    }, saveCredential, save);
+    }, saveCredential, save, discard);
     panel.append(form);
   }
   function access(panel, record) {
-    const box = el('section', null, 'setting-section settings-stack'); box.append(el('h2', `Agent access · ${record.name}`), el('p', record.acl.active ? 'Explicit access is independent of Burrow tool grants.' : 'Restored assignment inactive. Regrant access explicitly; editing the record does not reactivate it.', 'settings-help'));
+    const box = el('section', null, 'setting-section settings-stack'); box.append(el('h2', `Agent access · ${record.name}`), el('p', record.acl.active ? 'Explicit access is independent of Burrow tool grants.' : 'Restored assignment inactive. Save or discard edits before using Regrant access. Saving does not reactivate access.', 'settings-help'));
     if (record.quarantined) {
       box.replaceChildren(el('h2', `Agent access · ${record.name}`), el('p', 'Quarantined. Agent access cannot be granted.', 'settings-help'));
       panel.append(box);
@@ -409,15 +426,33 @@ export function mountManagement({ root, detailRoot = null, api, section = 'crede
     mode.addEventListener('change', sync);
     for (const checkbox of chosen.values()) checkbox.addEventListener('input', sync);
     sync();
-    async function saveAccess() {
-      if (!live || busy) return false;
-      const ids = selectedIds();
-      return operation(async () => { await write(`/records/${encodeURIComponent(record.id)}/acl`, 'PUT', { version: record.version, acl: { mode: mode.value, agents: mode.value === 'agents' ? ids : [], active: true } }); if (!live) return; draftScope = null; publishDraft(); await load(); }, 'Agent access saved.');
+    function writeAccess(active) {
+      const acl = { mode: mode.value, agents: mode.value === 'agents' ? selectedIds() : [], active };
+      return operation(async () => {
+        await write(`/records/${encodeURIComponent(record.id)}/acl`, 'PUT', { version: record.version, acl });
+        if (!live) return;
+        draftScope = null; publishDraft(); await load();
+      }, active ? 'Agent access saved.' : 'Assignment saved. Access remains inactive.');
+    }
+    function saveAccess() {
+      if (draftScope?.save !== saveAccess || !draftScope.dirty()) return false;
+      return writeAccess(record.acl.active);
     }
     const actions = el('div', null, 'model-actions');
-    const save = button(record.acl.active ? 'Save access' : 'Regrant access', () => void saveAccess(), 'primary');
-    actions.append(save); box.append(actions); panel.append(box);
-    bindDraft(box, () => JSON.stringify([mode.value, [...chosen].map(([id, checkbox]) => [id, checkbox.checked])]), saveAccess, record.acl.active && !stale.length ? save : null);
+    const save = button('Save changes', saveAccess, 'primary');
+    const discard = el('button', 'Discard', 'secondary'); discard.type = 'button';
+    actions.append(discard, save);
+    // Navigation Save must never implicitly reactivate a restored assignment.
+    let command;
+    if (!record.acl.active || stale.length) {
+      command = button(record.acl.active ? 'Remove unavailable assignments' : 'Regrant access', () => {
+        if (draftScope?.save !== saveAccess || draftScope.dirty()) return false;
+        return writeAccess(true);
+      });
+      actions.append(command);
+    }
+    box.append(actions); panel.append(box);
+    bindDraft(box, () => JSON.stringify([mode.value, mode.value === 'agents' ? selectedIds() : []]), saveAccess, save, discard, command);
   }
   function extras(container, restoreContainer = null) {
     const portability = el('section', null, 'setting-section settings-stack'); portability.append(el('h2', 'Encrypted backup'));

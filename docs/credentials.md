@@ -4,8 +4,8 @@
 2. Open **Settings → Goblin Secret Store → Credentials**.
 3. If Burrow authentication is enabled, your authenticated operator session is used automatically. Otherwise, the first visitor must **Claim vault** with a local password of at least 12 characters on a trusted, isolated network. On later visits, use **Unlock vault**.
 4. Name the credential, choose a template, and enter its fields. Keep sensitive values in fields marked **Protected (write-only)**. Credential names and field keys are public metadata.
-5. Select **Save credential**. New credentials start with no agent access.
-6. Open **Agent sharing**, select the credential, and choose **Selected agents** or **All agents** under **Access scope**. Select **Save access**. All agents includes future agents.
+5. Select **Save changes**. New credentials start with no agent access.
+6. Open **Agent sharing**, select the credential, and choose **Selected agents** or **All agents** under **Access scope**. Select **Save changes**. All agents includes future agents.
 7. Ask an authorized agent to use the credential as described below.
 8. Open **Backup & restore**, download an encrypted backup, and complete a restore drill before relying on the vault.
 
@@ -14,7 +14,7 @@ Audit history lives in **Archive → MODS → Goblin Secret Store**.
 
 ## Editor and unsaved changes
 
-Credentials use a list in its own Settings pane beside the selected editor; new credentials use the same editor. Name, service URL, template and fields commit together with **Save credential**, preserving the existing access assignment and opaque version. On a host without an overflow surface, the credential picker remains available in a disclosure above the editor.
+Credentials use a list in its own Settings pane beside the selected editor; new credentials use the same editor. Name, service URL, template and fields commit together with **Save changes**, preserving the existing access assignment and opaque version. On a host without an overflow surface, the credential picker remains available in a disclosure above the editor.
 
 Selecting another credential, creating another credential or logging out uses the shared Save/Discard/Stay guard. Failed writes retain entered values, selection and the unsaved state. While a write is in progress, controls and navigation are blocked to prevent duplicate requests. A successful save clears that draft even if the subsequent reload fails; read the visible reload error before assuming the refreshed view is ready.
 
@@ -38,7 +38,7 @@ Protected fields are write-only in Settings: saved values cannot be revealed or 
 
 Changing a protected field’s type requires a replacement or an explicit clear. Renaming the field invalidates references to its old name; obtain or update references after saving. Changing an existing credential's template keeps its fields until you adjust them explicitly.
 
-Use **Agent sharing → Save access** to change permissions. After a restore, use **Regrant access**; editing and saving the credential alone does not reactivate its restored assignment.
+Use **Agent sharing → Save changes** to change permissions. After a restore, use **Regrant access**; editing and saving the credential alone does not reactivate its restored assignment.
 
 
 ## Delete a credential

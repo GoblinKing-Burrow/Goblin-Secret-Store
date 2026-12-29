@@ -58,7 +58,8 @@ test('editing omits existing protected value but retains public value', async ()
   assert.equal(find('button', 'New credential'), undefined);
   find('button', 'Example').click();
   assert.ok(find('button', 'Create another credential'));
-  assert.equal(find('button', 'Save access'), undefined);
+  assert.equal(find('button', 'Regrant access'), undefined);
+  labeled(root, 'Credential name (public)').value = 'Renamed';
   const form = root.descendants().find(n => n.tagName === 'form'); await form.fire('submit'); await flush();
   const saved = JSON.parse(calls.find(c => c[0] === '/records/r' && c[1]?.method === 'PUT')[1].body);
   assert.deepEqual(saved.fields, [{ name: 'token', type: 'token', protected: true }, { name: 'optionalToken', type: 'token', protected: true }, { name: 'site', type: 'url', protected: false, value: 'https://example.org' }]);
@@ -70,10 +71,10 @@ test('agent sharing saves explicit all-agent scope without redundant confirmatio
 }, async ({ root, calls, find }) => {
   assert.equal(find('h2', 'New credential'), undefined);
   find('button', 'Example').click();
-  assert.equal(find('button', 'Save credential'), undefined);
+  assert.equal(find('button', 'Add field'), undefined);
   const scope = root.descendants().find(n => n.tagName === 'select' && n.parent?.textContent === 'Access scope'); scope.value = 'all'; scope.fire('change');
   assert.doesNotMatch(root.descendants().map(n => n.textContent).join(' '), /I understand this grants every agent access/);
-  find('button', 'Save access').click(); await flush();
+  find('button', 'Save changes').click(); await flush();
   assert.deepEqual(JSON.parse(calls.find(c => c[0] === '/records/r/acl')[1].body).acl, { mode: 'all', agents: [], active: true });
 }, 'sharing'));
 test('sharing hides disabled agents and preserves their grants without changing stale-ID cleanup', async () => fixture((path, init) => {
@@ -87,19 +88,19 @@ test('sharing hides disabled agents and preserves their grants without changing 
   assert.doesNotMatch(text, /Hidden granted|Hidden other|disabled-granted|disabled-other/);
   assert.match(text, /stale · unavailable/);
   const b = find('span', 'Agent B'); b.parent.children[0].checked = true;
-  find('button', 'Save access').click(); await flush();
+  find('button', 'Save changes').click(); await flush();
   assert.deepEqual(JSON.parse(calls.find(c => c[0] === '/records/r/acl')[1].body), { version: 2, acl: { mode: 'agents', agents: ['a', 'b', 'disabled-granted'], active: true } });
 }, 'sharing'));
 test('selected scope with only hidden grants remains savable; changing scope explicitly clears them', async () => fixture((path, init) => {
   if (path === '/records' && !init?.method) return { records: [{ id: 'r', name: 'Example', version: 2, fields: [], acl: { mode: 'agents', agents: ['off'], active: true } }] };
-  if (path === '/agents') return [{ id: 'off', name: 'Hidden', enabled: false }];
+  if (path === '/agents') return [{ id: 'off', name: 'Hidden', enabled: false }, { id: 'a', name: 'Agent A', enabled: true }];
   if (path === '/records/r/acl') return {};
   return base(path);
 }, async ({ root, calls, find }) => {
-  find('button', 'Example').click(); find('button', 'Save access').click(); await flush();
-  assert.deepEqual(JSON.parse(calls.filter(c => c[0] === '/records/r/acl')[0][1].body).acl, { mode: 'agents', agents: ['off'], active: true });
+  find('button', 'Example').click(); find('span', 'Agent A').parent.children[0].checked = true; find('button', 'Save changes').click(); await flush();
+  assert.deepEqual(JSON.parse(calls.filter(c => c[0] === '/records/r/acl')[0][1].body).acl, { mode: 'agents', agents: ['a', 'off'], active: true });
   const scope = root.descendants().find(n => n.tagName === 'select' && n.parent?.textContent === 'Access scope'); scope.value = 'none'; scope.fire('change');
-  find('button', 'Save access').click(); await flush();
+  find('button', 'Save changes').click(); await flush();
   assert.deepEqual(JSON.parse(calls.filter(c => c[0] === '/records/r/acl')[1][1].body).acl, { mode: 'none', agents: [], active: true });
 }, 'sharing'));
 test('restore is gated by phrase, file, and typed confirmation; presents inactive ACL warning', async () => fixture((path, init) => {
@@ -153,7 +154,7 @@ test('each Settings selection mounts only its own management surface and clears 
       }
       if (section === 'sharing') {
         overflow.node.descendants().find(n => n.tagName === 'button' && n.textContent === 'Existing').click();
-        assert.ok(has('Save access'));
+        assert.ok(has('Save changes'));
         assert.ok(overflow.node.descendants().some(n => n.textContent === 'Existing'));
       }
       cleanup(); assert.equal(primary.node, null); assert.equal(overflow.node, null);
@@ -725,6 +726,7 @@ for (const existingUrl of [undefined, 'https://auth.example.test/']) {
       const url = labeled(root, 'Service URL (public, optional)');
       assert.equal(url.type, 'url'); assert.equal(url.required, undefined);
       assert.equal(url.value, existingUrl || '');
+      labeled(root, 'Credential name (public)').value = 'Updated service';
       if (nextUrl !== null) url.value = nextUrl;
       find('button', 'Add field').click();
       rows(root).at(-1).children.find(n => n.textContent === 'Remove field').click();
@@ -860,7 +862,7 @@ test('active selected ACL preserves picker-hidden identities and removes only tr
   assert.doesNotMatch(text, /filtered-id/);
   assert.match(text, /deleted-id · unavailable/);
   find('span', 'Agent A').parent.children[0].checked = false;
-  find('button', 'Save access').click(); await flush();
+  find('button', 'Save changes').click(); await flush();
   assert.deepEqual(JSON.parse(calls.find(([p]) => p === '/records/r/acl')[1].body).acl, { mode: 'agents', agents: ['filtered-id'], active: true });
 }, 'sharing'));
 
@@ -874,12 +876,12 @@ for (const [active, ids, known] of [[true, ['deleted-id'], []], [true, [], []], 
     }, async ({ calls, find }) => {
       find('button', 'Example').click();
       assert.equal(find('p', 'No agents selected.').hidden, false);
-      const action = find('button', active ? 'Save access' : 'Regrant access');
+      const action = find('button', !active ? 'Regrant access' : ids.length ? 'Remove unavailable assignments' : 'Save changes');
       if (active && !ids.length) { assert.equal(action.disabled, true); return; }
       action.click(); await flush();
       assert.deepEqual(JSON.parse(calls.find(([p]) => p === '/records/r/acl')[1].body).acl, { mode: 'agents', agents: [], active: true });
       assert.equal(find('p', 'No agents selected.').hidden, false);
-      assert.equal(find('button', 'Save access').disabled, true);
+      assert.equal(find('button', 'Save changes').disabled, true);
     }, 'sharing');
   });
 }
