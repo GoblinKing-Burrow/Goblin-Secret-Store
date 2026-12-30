@@ -31,7 +31,7 @@ function updateMultiline(raw, before, after, selection) {
   return raw.slice(0, rawOffset(raw, start)) + after.slice(start, nextEnd) + raw.slice(rawOffset(raw, end));
 }
 /** Operator-facing vault. Sensitive inputs live in this mount; the local session lives in scoped module memory. */
-export function mountManagement({ root, detailRoot = null, api, section = 'credentials', runtimeScope, modId, setDraft, navigate, confirm }) {
+export function mountManagement({ sharedActions, root, detailRoot = null, api, section = 'credentials', runtimeScope, modId, setDraft, navigate, confirm }) {
   const abort = new AbortController();
   const session = vaultSession(runtimeScope, modId);
   let draftScope = null, lastError = '', authGeneration = 0;
@@ -344,7 +344,7 @@ export function mountManagement({ root, detailRoot = null, api, section = 'crede
     body.append(button('Add field', () => { captureFields(); draft.push({ name: '', type: 'text', protected: false }); drawFields(); }));
     const actions = el('div', null, 'model-actions'), save = el('button', 'Save changes', 'primary');
     const discard = el('button', 'Discard', 'secondary'); discard.type = 'button';
-    save.type = 'submit'; actions.append(discard, save);
+    save.type = 'submit'; if (sharedActions !== true) actions.append(discard, save);
     if (record) actions.append(button('Create another credential', () => guarded(() => { selected = null; render(); })));
     if (record) {
       const danger = el('div', null, 'settings-danger-actions');
@@ -388,7 +388,7 @@ export function mountManagement({ root, detailRoot = null, api, section = 'crede
       }, 'Credential saved. Protected values cannot be viewed here.');
       return saved;
     }
-    form.addEventListener('submit', e => { e.preventDefault(); return saveCredential(); });
+    form.addEventListener('submit', e => { e.preventDefault(); if (sharedActions !== true) return saveCredential(); });
     changed = bindDraft(form, () => {
       captureFields();
       return JSON.stringify([name.value, serviceUrl.value, template.value, draft.map(f => [f.name, f.type, f.protected, f.editValue, f.clear, f.protectedOrigin?.name])]);
@@ -441,7 +441,7 @@ export function mountManagement({ root, detailRoot = null, api, section = 'crede
     const actions = el('div', null, 'model-actions');
     const save = button('Save changes', saveAccess, 'primary');
     const discard = el('button', 'Discard', 'secondary'); discard.type = 'button';
-    actions.append(discard, save);
+    if (sharedActions !== true) actions.append(discard, save);
     // Navigation Save must never implicitly reactivate a restored assignment.
     let command;
     if (!record.acl.active || stale.length) {

@@ -6,7 +6,7 @@ export const settingsSections = [
   { id: 'backup', label: 'Backup & restore' },
 ];
 
-export function mountSettings({ section, primary, overflow, api, runtimeScope, modId, setDraft, navigate, confirm }) {
+export function mountSettings({ sharedActions, section, primary, overflow, api, runtimeScope, modId, setDraft, navigate, confirm }) {
   // Opt owned surfaces into the existing normalized section/action grammar.
   // Do not modify host targets or add settings-content-workspace: the host
   // continues to own tracks, scrolling and responsive layout.
@@ -27,6 +27,6 @@ export function mountSettings({ section, primary, overflow, api, runtimeScope, m
     root.append(error);
     return () => { primary.clear(); overflow?.clear(); };
   }
-  const cleanup = mountManagement({ root, detailRoot, api, section, runtimeScope, modId, setDraft, navigate, confirm });
+  const cleanup = mountManagement({ sharedActions, root, detailRoot, api, section, runtimeScope, modId, setDraft, navigate, confirm });
   return () => { cleanup(); primary.clear(); overflow?.clear(); };
 }
