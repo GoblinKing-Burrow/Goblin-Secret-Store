@@ -1,7 +1,7 @@
 {
   "id": "goblin-secret-store",
   "name": "Goblin Secret Store",
-  "version": "2027.01.01",
+  "version": "2027.01.02",
   "managedSkills": [
     {
       "id": "goblin-secret-store",
